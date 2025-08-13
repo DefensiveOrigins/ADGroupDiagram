@@ -14,7 +14,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("ADGroupDiagram")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+6adb9e868c47985c68c27b3310b8e89e9679d2ae")]
 [assembly: System.Reflection.AssemblyProductAttribute("ADGroupDiagram")]
 [assembly: System.Reflection.AssemblyTitleAttribute("ADGroupDiagram")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
