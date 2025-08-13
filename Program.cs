@@ -5,16 +5,15 @@ using System.DirectoryServices;
 using System.DirectoryServices.AccountManagement;
 using System.IO;
 using System.Linq;
-using System.Reflection.PortableExecutable;
 using System.Text;
-using DirectoryEntry = System.DirectoryServices.DirectoryEntry;
 
+// Alias to disambiguate DirectoryEntry
+using DirectoryEntry = System.DirectoryServices.DirectoryEntry;
 
 namespace ADGroupGrapher
 {
     class Program
     {
-        // Node info we want to show on the graph
         private sealed class GroupInfo
         {
             public string SamAccountName { get; set; } = "";
@@ -23,17 +22,42 @@ namespace ADGroupGrapher
             public int ImmediateGroupCount { get; set; }
         }
 
+        private sealed class UserInfo
+        {
+            public string SamAccountName { get; set; } = "";
+            public string DisplayName { get; set; } = "";
+            public string DistinguishedName { get; set; } = "";
+        }
+
         static int Main(string[] args)
         {
+            bool includeUsers = args.Any(a =>
+                string.Equals(a, "--include-users", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(a, "-u", StringComparison.OrdinalIgnoreCase));
+
+            if (args.Any(a => a is "-h" or "/?" or "--help"))
+            {
+                Console.WriteLine("Usage: ADGroupGrapher.exe [--include-users|-u]");
+                Console.WriteLine("Creates ad-groups.dot, ad-groups.png (if Graphviz available), and ad-groups.html.");
+                return 0;
+            }
+
             Console.WriteLine("Enumerating Active Directory groups using current user context...");
+            Console.WriteLine(includeUsers
+                ? "Option: include users in graph (immediate group members only)."
+                : "Option: groups only (default).");
+
             try
             {
-                var (groups, edges, cycleEdges) = BuildGroupGraph();
-                Console.WriteLine($"Found {groups.Count} groups and {edges.Count} group→group relationships.");
+                var graph = BuildGroupGraph(includeUsers);
+
+                Console.WriteLine($"Found {graph.Groups.Count} groups and {graph.GroupEdges.Count} group→group relationships.");
+                if (includeUsers)
+                    Console.WriteLine($"Included {graph.Users.Count} users and {graph.GroupUserEdges.Count} group→user memberships.");
 
                 // Write DOT
                 var dotPath = Path.GetFullPath("ad-groups.dot");
-                File.WriteAllText(dotPath, BuildDot(groups, edges, cycleEdges), new UTF8Encoding(false));
+                File.WriteAllText(dotPath, BuildDot(graph, includeUsers), new UTF8Encoding(false));
                 Console.WriteLine($"Wrote DOT: {dotPath}");
 
                 // Try to render PNG via Graphviz (optional)
@@ -44,10 +68,10 @@ namespace ADGroupGrapher
                 }
                 else
                 {
-                    Console.WriteLine("Graphviz not found (dot.exe). Skipping PNG render.");
+                    Console.WriteLine("Graphviz (dot.exe) not found on PATH. Skipping PNG render.");
                 }
 
-                // Write a portable HTML viewer that renders the DOT in-browser via Viz.js CDN
+                // Portable HTML viewer
                 var htmlPath = Path.GetFullPath("ad-groups.html");
                 File.WriteAllText(htmlPath, BuildHtmlViewer(File.ReadAllText(dotPath, Encoding.UTF8)), new UTF8Encoding(false));
                 Console.WriteLine($"Wrote HTML viewer: {htmlPath}");
@@ -63,27 +87,25 @@ namespace ADGroupGrapher
             }
         }
 
-        /// <summary>
-        /// Enumerates all groups and builds adjacency + detects cycle edges.
-        /// </summary>
-        private static (Dictionary<string, GroupInfo> Groups,
-                        HashSet<(string From, string To)> Edges,
-                        HashSet<(string From, string To)> CycleEdges)
-            BuildGroupGraph()
+        private sealed class GraphData
         {
-            // Use the current domain context
-            using var ctx = new PrincipalContext(ContextType.Domain);
+            public Dictionary<string, GroupInfo> Groups { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public HashSet<(string From, string To)> GroupEdges { get; } = new(new EdgeComparer());
+            public HashSet<(string From, string To)> CycleEdges { get; } = new(new EdgeComparer());
 
-            // Search for all groups
+            // Only populated if includeUsers = true
+            public Dictionary<string, UserInfo> Users { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public HashSet<(string Group, string User)> GroupUserEdges { get; } = new(new EdgeComparerGU());
+        }
+
+        private static GraphData BuildGroupGraph(bool includeUsers)
+        {
+            var result = new GraphData();
+
+            using var ctx = new PrincipalContext(ContextType.Domain);
             var groupQuery = new GroupPrincipal(ctx);
             using var searcher = new PrincipalSearcher(groupQuery);
-
             var groupPrincipals = searcher.FindAll().OfType<GroupPrincipal>().ToList();
-
-            // Index groups by SID/Name for stable IDs
-            // We'll use sAMAccountName as node id when available, else fall back to SID/Guid
-            var groups = new Dictionary<string, GroupInfo>(StringComparer.OrdinalIgnoreCase);
-            var edges = new HashSet<(string From, string To)>(new EdgeComparer());
 
             int processed = 0;
             foreach (var gp in groupPrincipals)
@@ -93,38 +115,33 @@ namespace ADGroupGrapher
                     Console.WriteLine($"Processing groups... {processed}/{groupPrincipals.Count}");
 
                 var nodeId = StableGroupId(gp);
-                if (!groups.ContainsKey(nodeId))
+                if (!result.Groups.ContainsKey(nodeId))
                 {
-                    groups[nodeId] = new GroupInfo
+                    result.Groups[nodeId] = new GroupInfo
                     {
                         SamAccountName = gp.SamAccountName ?? nodeId,
                         DistinguishedName = gp.DistinguishedName ?? ""
                     };
                 }
 
-                // Count immediate members (no recursion)
                 int userCount = 0;
                 int groupCount = 0;
 
-                // gp.Members is immediate only; GetMembers(true) would recurse
                 foreach (var member in gp.Members)
                 {
                     try
                     {
-                        // Distinguish between users and groups via structural class
-                        if (member.StructuralObjectClass?.Equals("group", StringComparison.OrdinalIgnoreCase) == true)
+                        if (string.Equals(member.StructuralObjectClass, "group", StringComparison.OrdinalIgnoreCase))
                         {
                             groupCount++;
 
-                            // Relationship: gp -> nested group
-                            string childId = MemberPrincipalToGroupId(member);
+                            var childId = MemberPrincipalToGroupId(member);
                             if (childId != null)
                             {
-                                edges.Add((nodeId, childId));
-                                // Ensure child exists in dictionary (may not have been iterated yet)
-                                if (!groups.ContainsKey(childId))
+                                result.GroupEdges.Add((nodeId, childId));
+                                if (!result.Groups.ContainsKey(childId))
                                 {
-                                    groups[childId] = new GroupInfo
+                                    result.Groups[childId] = new GroupInfo
                                     {
                                         SamAccountName = member.SamAccountName ?? childId,
                                         DistinguishedName = (member as Principal)?.DistinguishedName ?? ""
@@ -134,13 +151,24 @@ namespace ADGroupGrapher
                         }
                         else
                         {
-                            // Assume non-group -> treat as user/device/etc.
                             userCount++;
+
+                            if (includeUsers)
+                            {
+                                // Build user node and group→user edge (immediate only)
+                                var (userId, userInfo) = MemberPrincipalToUser(member);
+                                if (userId != null)
+                                {
+                                    if (!result.Users.ContainsKey(userId))
+                                        result.Users[userId] = userInfo!;
+                                    result.GroupUserEdges.Add((nodeId, userId));
+                                }
+                            }
                         }
                     }
                     catch
                     {
-                        // Ignore edge-case objects we can't read
+                        // Ignore unreadable/edge-case objects
                     }
                     finally
                     {
@@ -148,33 +176,28 @@ namespace ADGroupGrapher
                     }
                 }
 
-                groups[nodeId].ImmediateUserCount = userCount;
-                groups[nodeId].ImmediateGroupCount = groupCount;
+                result.Groups[nodeId].ImmediateUserCount = userCount;
+                result.Groups[nodeId].ImmediateGroupCount = groupCount;
 
                 gp.Dispose();
             }
 
-            // Detect cycles (edges that participate in cycles)
-            var cycleEdges = DetectCycleEdges(groups.Keys, edges);
-
-            return (groups, edges, cycleEdges);
+            // Cycle detection across group→group edges only
+            result.CycleEdges.UnionWith(DetectCycleEdges(result.Groups.Keys, result.GroupEdges));
+            return result;
         }
 
         private static string StableGroupId(GroupPrincipal gp)
         {
-            // Prefer sAMAccountName; if null, fall back to SID or Guid
             if (!string.IsNullOrWhiteSpace(gp.SamAccountName))
                 return gp.SamAccountName;
-
             if (gp.Sid != null)
                 return gp.Sid.Value;
-
             return gp.Guid?.ToString("D") ?? Guid.NewGuid().ToString("N");
         }
 
         private static string? MemberPrincipalToGroupId(Principal member)
         {
-            // Try to map a member Principal (that is a group) to a stable id
             try
             {
                 if (member is GroupPrincipal mg)
@@ -184,10 +207,8 @@ namespace ADGroupGrapher
                         : (mg.Sid != null ? mg.Sid.Value : mg.Guid?.ToString("D"));
                 }
 
-                // Sometimes Principal is not typed; check StructuralObjectClass then bind
                 if (member.StructuralObjectClass?.Equals("group", StringComparison.OrdinalIgnoreCase) == true)
                 {
-                    // Rebind as DirectoryEntry to read sAMAccountName quickly
                     var de = member.GetUnderlyingObject() as DirectoryEntry;
                     if (de != null)
                     {
@@ -202,16 +223,56 @@ namespace ADGroupGrapher
                             return sid;
                         }
                     }
-
                     return member.Guid?.ToString("D");
                 }
             }
+            catch { }
+            return null;
+        }
+
+        private static (string? UserId, UserInfo? Info) MemberPrincipalToUser(Principal member)
+        {
+            try
+            {
+                // Try properties via DirectoryEntry for speed/flexibility
+                var de = member.GetUnderlyingObject() as DirectoryEntry;
+                string? sam = null, display = null, dn = (member as Principal)?.DistinguishedName ?? "";
+
+                if (de != null)
+                {
+                    sam = de.Properties["sAMAccountName"]?.Value as string;
+                    display = de.Properties["displayName"]?.Value as string;
+                    // fallbacks if needed
+                    if (string.IsNullOrWhiteSpace(sam))
+                        sam = (member as UserPrincipal)?.SamAccountName ?? member.SamAccountName ?? member.Guid?.ToString("D");
+                }
+                else
+                {
+                    sam = (member as UserPrincipal)?.SamAccountName ?? member.SamAccountName ?? member.Guid?.ToString("D");
+                    display = (member as UserPrincipal)?.DisplayName;
+                }
+
+                if (string.IsNullOrWhiteSpace(sam))
+                {
+                    // Last-ditch SID
+                    if (member.Sid != null) sam = member.Sid.Value;
+                }
+
+                if (string.IsNullOrWhiteSpace(sam))
+                    return (null, null);
+
+                var info = new UserInfo
+                {
+                    SamAccountName = sam!,
+                    DisplayName = display ?? "",
+                    DistinguishedName = dn
+                };
+                return (sam, info);
+            }
             catch
             {
-                // Ignore read issues
+                return (null, null);
             }
-
-            return null;
         }
 
         private static HashSet<(string From, string To)> DetectCycleEdges(
@@ -244,8 +305,7 @@ namespace ADGroupGrapher
                         }
                         else if (onStack.Contains(v))
                         {
-                            // Back-edge u->v is part of a cycle
-                            cycleEdges.Add((u, v));
+                            cycleEdges.Add((u, v)); // back-edge
                         }
                     }
                 }
@@ -254,47 +314,68 @@ namespace ADGroupGrapher
             }
 
             foreach (var n in nodes)
-            {
                 if (!visited.Contains(n))
                     Dfs(n);
-            }
 
             return cycleEdges;
         }
 
-        private static string BuildDot(
-            Dictionary<string, GroupInfo> groups,
-            HashSet<(string From, string To)> edges,
-            HashSet<(string From, string To)> cycleEdges)
+        private static string BuildDot(GraphData g, bool includeUsers)
         {
-            // Keep it readable; if you have huge domains consider pruning or splitting per OU.
             var sb = new StringBuilder();
             sb.AppendLine("digraph ADGroups {");
             sb.AppendLine("  graph [rankdir=LR, overlap=false, splines=true];");
-            sb.AppendLine("  node  [shape=box, style=filled, fillcolor=\"lightgray\", fontname=\"Segoe UI\", fontsize=10];");
+            sb.AppendLine("  node  [fontname=\"Segoe UI\", fontsize=10];");
             sb.AppendLine("  edge  [color=\"gray40\"];");
 
-            // Nodes
-            foreach (var kv in groups.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+            // Group nodes (boxes)
+            sb.AppendLine("  // Group nodes");
+            foreach (var kv in g.Groups.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
             {
                 var id = DotId(kv.Key);
-                var g = kv.Value;
-                string label = $"{Escape(g.SamAccountName)}\\nUsers: {g.ImmediateUserCount}  Groups: {g.ImmediateGroupCount}";
-                sb.AppendLine($"  {id} [label=\"{label}\"];");
+                var gi = kv.Value;
+                string label = $"{Escape(gi.SamAccountName)}\\nUsers: {gi.ImmediateUserCount}  Groups: {gi.ImmediateGroupCount}";
+                sb.AppendLine($"  {id} [shape=box, style=filled, fillcolor=\"lightgray\", label=\"{label}\"];");
             }
 
-            // Edges
-            foreach (var e in edges)
+            // Optional user nodes (ellipses)
+            if (includeUsers && g.Users.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("  // User nodes");
+                foreach (var kv in g.Users.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+                {
+                    var id = DotId(kv.Key);
+                    var ui = kv.Value;
+                    var disp = string.IsNullOrWhiteSpace(ui.DisplayName) ? "" : $"\\n{Escape(ui.DisplayName)}";
+                    var label = $"{Escape(ui.SamAccountName)}{disp}";
+                    sb.AppendLine($"  {id} [shape=ellipse, style=filled, fillcolor=\"white\", label=\"{label}\"];");
+                }
+            }
+
+            // Group→Group edges (with cycles in red)
+            sb.AppendLine();
+            sb.AppendLine("  // Group→Group edges");
+            foreach (var e in g.GroupEdges)
             {
                 string from = DotId(e.From);
                 string to = DotId(e.To);
-                if (cycleEdges.Contains(e))
-                {
+                if (g.CycleEdges.Contains(e))
                     sb.AppendLine($"  {from} -> {to} [color=\"red\", penwidth=2];");
-                }
                 else
-                {
                     sb.AppendLine($"  {from} -> {to};");
+            }
+
+            // Optional Group→User edges (dashed)
+            if (includeUsers && g.GroupUserEdges.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("  // Group→User edges (immediate membership)");
+                foreach (var e in g.GroupUserEdges)
+                {
+                    string from = DotId(e.Group);
+                    string to = DotId(e.User);
+                    sb.AppendLine($"  {from} -> {to} [style=dashed, color=\"gray55\"];");
                 }
             }
 
@@ -302,20 +383,10 @@ namespace ADGroupGrapher
             return sb.ToString();
         }
 
-        private static string DotId(string raw)
-        {
-            // Quote the id to avoid DOT identifier issues
-            return "\"" + Escape(raw) + "\"";
-        }
+        private static string DotId(string raw) => "\"" + Escape(raw) + "\"";
 
-        private static string Escape(string s)
-        {
-            return s
-                .Replace("\\", "\\\\")
-                .Replace("\"", "\\\"")
-                .Replace("\n", "\\n")
-                .Replace("\r", "");
-        }
+        private static string Escape(string s) =>
+            s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "");
 
         private static bool TryRunGraphviz(string dotPath, string pngPath)
         {
@@ -332,24 +403,15 @@ namespace ADGroupGrapher
                 };
                 using var p = Process.Start(psi);
                 if (p == null) return false;
-                p.WaitForExit(20000); // 20s timeout
-
+                p.WaitForExit(20000);
                 return p.ExitCode == 0 && File.Exists(pngPath);
             }
-            catch
-            {
-                return false;
-            }
+            catch { return false; }
         }
 
         private static string BuildHtmlViewer(string dot)
         {
-            // Minimal HTML that pulls Viz.js from CDN to render our DOT in-browser.
-            // If you need fully-offline viewing, keep the PNG or host viz.js locally.
-            var escapedDot = dot
-                .Replace("\\", "\\\\")
-                .Replace("`", "\\`");
-
+            var escapedDot = dot.Replace("\\", "\\\\").Replace("`", "\\`");
             return $@"<!doctype html>
 <html>
 <head>
@@ -360,13 +422,14 @@ namespace ADGroupGrapher
     html, body {{ height: 100%; margin: 0; }}
     #graph {{ width: 100%; height: 100%; overflow: auto; }}
     .note {{
-      position: fixed; bottom: 8px; left: 12px; background: #fff7cc; padding: 6px 10px; border: 1px solid #e6d98b; border-radius: 6px; font-family: Segoe UI, sans-serif; font-size: 12px;
+      position: fixed; bottom: 8px; left: 12px; background: #fff7cc; padding: 6px 10px;
+      border: 1px solid #e6d98b; border-radius: 6px; font-family: Segoe UI, sans-serif; font-size: 12px;
     }}
   </style>
 </head>
 <body>
   <div id=""graph""></div>
-  <div class=""note"">Red edges indicate circular (cyclic) group nesting.</div>
+  <div class=""note"">Red edges: circular group nesting. Dashed edges: group→user membership.</div>
   <script src=""https://cdn.jsdelivr.net/npm/viz.js@2.1.2/viz.js""></script>
   <script src=""https://cdn.jsdelivr.net/npm/viz.js@2.1.2/full.render.js""></script>
   <script>
@@ -387,10 +450,19 @@ namespace ADGroupGrapher
             public bool Equals((string From, string To) x, (string From, string To) y)
                 => StringComparer.OrdinalIgnoreCase.Equals(x.From, y.From) &&
                    StringComparer.OrdinalIgnoreCase.Equals(x.To, y.To);
-
             public int GetHashCode((string From, string To) obj)
                 => StringComparer.OrdinalIgnoreCase.GetHashCode(obj.From) * 397 ^
                    StringComparer.OrdinalIgnoreCase.GetHashCode(obj.To);
+        }
+
+        private sealed class EdgeComparerGU : IEqualityComparer<(string Group, string User)>
+        {
+            public bool Equals((string Group, string User) x, (string Group, string User) y)
+                => StringComparer.OrdinalIgnoreCase.Equals(x.Group, y.Group) &&
+                   StringComparer.OrdinalIgnoreCase.Equals(x.User, y.User);
+            public int GetHashCode((string Group, string User) obj)
+                => StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Group) * 397 ^
+                   StringComparer.OrdinalIgnoreCase.GetHashCode(obj.User);
         }
     }
 }
